@@ -1,10 +1,10 @@
 data:
     dataset_type: "cached_threedfront"
     encoding_type: "cached_diffusion_cosin_angle_objfeatsnorm_lat32_wocm" #"****_no_prm"
-    dataset_directory: "../3d_front_processed/bedrooms_objfeats_32_64"
-    annotation_file: "../config/bedroom_threed_front_splits.csv"
-    path_to_invalid_scene_ids: "../config/invalid_threed_front_rooms.txt"
-    path_to_invalid_bbox_jids: "../config/black_list.txt"
+    dataset_directory: "3d_front_processed/bedrooms_objfeats_32_64"
+    annotation_file: "config/bedroom_threed_front_splits.csv"
+    path_to_invalid_scene_ids: "config/invalid_threed_front_rooms.txt"
+    path_to_invalid_bbox_jids: "config/black_list.txt"
     augmentations: ["fixed_rotations"]
     filter_fn: "threed_front_bedroom" #"no_filtering"
     train_stats: "dataset_stats.txt"
@@ -43,7 +43,24 @@ network:
         loss_separate: true
         # calculate iou loss
         loss_iou: true
-        train_stats_file: "../3d_front_processed/bedrooms_objfeats_32_64/dataset_stats.txt"
+        train_stats_file: "3d_front_processed/bedrooms_objfeats_32_64/dataset_stats.txt"
+        
+        # ===== 物理约束损失配置 =====
+        # 注意：这些配置必须在 diffusion_kwargs 下才能被读取
+        use_constraint_loss: true          # 启用物理约束（碰撞/边界）
+        constraint_weight: 0.5             # 总体约束权重，减少对MSE的影响
+        strict_collision_weight: 3.0       # 碰撞惩罚权重
+        strict_boundary_weight: 5.0        # 边界惩罚权重
+        strict_penetration_weight: 2.0     # 穿透惩罚权重
+        constraint_margin: 0.02            # 碰撞检测边距
+        
+        # ===== 范围约束损失配置 =====
+        range_constraint_weight: 0.3       # 范围约束权重（防止输出超出[-1,1]）
+        
+        # ===== 比例约束损失配置（新增）=====
+        # 这些约束防止家具比例失真（如被压扁）
+        aspect_ratio_weight: 2.0           # 宽高比约束权重（防止比例失真）
+        size_reg_weight: 0.5               # 尺寸正则化权重（防止物体过小）
 
     net_kwargs:
         dim: 512
@@ -55,7 +72,7 @@ network:
         objfeat_dim: 32
         context_dim: 0
         instanclass_dim: 128 
-        seperate_all: true  
+        seperate_all: true
 
 feature_extractor:
     name: "resnet18"
@@ -65,24 +82,24 @@ feature_extractor:
 
 training:
     splits: ["train", "val"]
-    epochs: 60000
+    epochs: 10010
     steps_per_epoch: 500
-    batch_size: 128
-    save_frequency: 2000
+    batch_size: 512
+    save_frequency: 1000
     max_grad_norm: 10
     # optimizer
     optimizer: Adam
     weight_decay: 0.0
     # schedule
     schedule: 'step'
-    lr: 0.0002
+    lr: 0.0001
     lr_step: 10000
     lr_decay: 0.5
 
 validation:
     splits: ["test"]
     frequency: 10
-    batch_size: 128
+    batch_size: 2048
     gen_traj: false
     num_step: 100
     gen_gt: false

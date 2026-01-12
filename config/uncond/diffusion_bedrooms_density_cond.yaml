@@ -1,0 +1,117 @@
+﻿data:
+    dataset_type: "cached_threedfront"
+    # 使用 "cond" 后缀来启用带条件的数据集
+    encoding_type: "cached_diffusion_cosin_angle_objfeatsnorm_lat32_wocm_cond"
+    dataset_directory: "../3d_front_processed/bedrooms_objfeats_32_64"
+    annotation_file: "../config/bedroom_threed_front_splits.csv"
+    path_to_invalid_scene_ids: "../config/invalid_threed_front_rooms.txt"
+    path_to_invalid_bbox_jids: "../config/black_list.txt"
+    augmentations: ["fixed_rotations", "jitter"]
+    filter_fn: "threed_front_bedroom"
+    train_stats: "dataset_stats.txt"
+    room_layout_size: "64,64"
+
+network:
+    type: "diffusion_scene_layout_ddpm"
+    net_type: "unet1d"
+
+    point_dim: 62
+    latent_dim: 64
+    room_mask_condition: true
+    sample_num_points: 12
+
+    objectness_dim: 0
+    class_dim: 22
+    angle_dim: 2
+    objfeat_dim: 32
+
+    learnable_embedding: true
+    instance_condition: true
+    instance_emb_dim: 128
+
+    # ===== 新增：密度条件 =====
+    density_condition: true
+    density_emb_dim: 32
+
+    diffusion_kwargs:
+        schedule_type: 'linear'
+        beta_start: 0.0001
+        beta_end: 0.02
+        time_num: 1000 
+        loss_type: 'mse'
+        model_mean_type: 'v'
+        model_var_type: 'fixedsmall'
+        loss_separate: true
+        loss_iou: true
+        train_stats_file: "../3d_front_processed/bedrooms_objfeats_32_64/dataset_stats.txt"
+        
+        # ===== 约束损失配置 =====
+        use_constraint_loss: true
+        constraint_weight: 0.15
+        
+        # 碰撞约束 - 高密度场景需要更强的碰撞约束
+        strict_collision_weight: 3.0
+        strict_penetration_weight: 2.0
+        strict_boundary_weight: 0.0
+        
+        # 范围约束
+        range_constraint_weight: 0.3
+        size_reg_weight: 0.5
+        
+        # 宽高比约束
+        aspect_ratio_weight: 1.5
+        
+        # 边界约束
+        soft_boundary_weight: 0.5
+
+    net_kwargs:
+        dim: 512
+        dim_mults: [1, 1, 1, 1]
+        channels: 62 
+        objectness_dim: 0
+        class_dim: 22
+        angle_dim: 2
+        objfeat_dim: 32
+        # 实际 condition 维度 = latent_dim + instance_emb_dim + density_emb_dim
+        # = 64 + 128 + 32 = 224
+        context_dim: 0
+        instanclass_dim: 224
+        seperate_all: true
+        use_full_attention: true
+
+feature_extractor:
+    name: "resnet18"
+    feature_size: 64
+    freeze_bn: true
+    input_channels: 1
+
+training:
+    splits: ["train", "val"]
+    epochs: 10010
+    steps_per_epoch: 500
+    batch_size: 128
+    save_frequency: 500
+    max_grad_norm: 500
+    optimizer: Adam
+    weight_decay: 0.0
+    schedule: 'step'
+    lr: 0.0001
+    lr_step: 100
+    lr_decay: 0.9
+
+validation:
+    splits: ["test"]
+    frequency: 10
+    batch_size: 128
+    gen_traj: false
+    num_step: 100
+    gen_gt: false
+    gen_prob_map: false
+    gen_visualization: true
+    gen_ply: true
+    vis_num_sequences: 1
+    ply_num_sequences: 1
+
+logger:
+    type: "wandb"
+    project: "diffuscene-density"

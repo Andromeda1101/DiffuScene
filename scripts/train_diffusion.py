@@ -113,6 +113,22 @@ def main(argv):
     # Parse the config file
     config = load_config(args.config_file)
 
+    # ===== 新增：自动修正相对路径 =====
+    # 如果在项目根目录运行，配置文件中的 ../ 会导致找不到文件
+    for key in ["dataset_directory", "annotation_file", "path_to_invalid_scene_ids", "path_to_invalid_bbox_jids"]:
+        if key in config["data"] and isinstance(config["data"][key], str) and config["data"][key].startswith("../"):
+            local_path = config["data"][key].replace("../", "./")
+            if os.path.exists(local_path):
+                config["data"][key] = local_path
+    
+    if "diffusion_kwargs" in config["network"] and "train_stats_file" in config["network"]["diffusion_kwargs"]:
+        path = config["network"]["diffusion_kwargs"]["train_stats_file"]
+        if path.startswith("../"):
+            local_path = path.replace("../", "./")
+            if os.path.exists(local_path):
+                config["network"]["diffusion_kwargs"]["train_stats_file"] = local_path
+    # ================================
+
     train_dataset = get_encoded_dataset(
         config["data"],
         filter_function(
@@ -252,7 +268,7 @@ def main(argv):
             )
         StatsLogger.instance().clear()
 
-        if i % val_every == 0 and i > 0:
+        if i % val_every == 0:
             print("====> Validation Epoch ====>")
             network.eval()
             for b, sample in enumerate(val_loader):
@@ -263,11 +279,307 @@ def main(argv):
                 batch_loss = validate_on_batch(network, sample, config)
                 StatsLogger.instance().print_progress(-1, b+1, batch_loss)
             StatsLogger.instance().clear()
+            
+            # ===== 新增：验证时生成可视化 =====
+            if config["validation"].get("gen_visualization", False):
+                print("====> Generating visualization ====>")
+                try:
+                    generate_validation_visualization(
+                        network, train_dataset, config, 
+                        experiment_directory, epoch=i, device=device
+                    )
+                except Exception as e:
+                    print(f"Warning: Visualization generation failed: {e}")
+            
+            # ===== 新增：验证时生成PLY =====
+            if config["validation"].get("gen_ply", True):
+                print("====> Generating PLY from validation ====>")
+                try:
+                    generate_validation_ply(
+                        network, train_dataset, config, 
+                        experiment_directory, epoch=i, device=device
+                    )
+                except Exception as e:
+                    print(f"Warning: PLY generation failed: {e}")
+            
             print("====> Validation Epoch ====>")
     
     # Finish wandb run
     if args.with_wandb_logger:
         WandB.instance().finish()
+
+
+def generate_validation_visualization(network, dataset, config, output_dir, epoch, device):
+    """
+    在验证时生成场景可视化 - 与 generate_diffusion.py 一致的逻辑
+    """
+    from simple_3dviz import Scene
+    from pyrr import Matrix44
+    from scene_synthesis.utils import get_textured_objects
+    from scene_synthesis.datasets.threed_future_dataset import ThreedFutureDataset
+    import utils
+    
+    vis_dir = os.path.join(output_dir, f"visualizations/epoch_{epoch:05d}")
+    os.makedirs(vis_dir, exist_ok=True)
+    
+    # 加载 3D 模型库
+    project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    path_to_3d_models = os.path.join(project_root, "3d_front_processed/threed_future_model_bedroom.pkl")
+    if not os.path.exists(path_to_3d_models):
+        print(f"Warning: 3D model pkl not found at {path_to_3d_models}")
+        return
+    objects_dataset = ThreedFutureDataset.from_pickled_dataset(path_to_3d_models)
+    
+    # 修正模型路径
+    model_base_dir = os.path.join(project_root, "dataset/3D-FUTURE-model")
+    for obj in objects_dataset.objects:
+        obj.path_to_models = model_base_dir
+
+    # 获取类别标签 (包含start/end)
+    classes = np.array(dataset.class_labels)
+    
+    # 渲染设置 - 与 generate_diffusion.py 一致
+    scene_top2down = Scene(size=(256, 256), background=[0, 0, 0, 1])
+    scene_top2down.up_vector = (0, 0, -1)
+    scene_top2down.camera_target = (0, 0, 0)
+    scene_top2down.camera_position = (0, 4, 0)
+    scene_top2down.light = (0, 4, 0)
+    scene_top2down.camera_matrix = Matrix44.orthogonal_projection(
+        left=-3.1, right=3.1, bottom=-3.1, top=3.1, near=0.1, far=6
+    )
+    
+    num_sequences = config["validation"].get("vis_num_sequences", 3)
+    
+    network.eval()
+    with torch.no_grad():
+        for j in range(num_sequences):
+            try:
+                # 获取一个房间布局作为条件
+                sample = dataset[j % len(dataset)]
+                room_layout = sample["room_layout"]
+                if isinstance(room_layout, np.ndarray):
+                    room_layout = torch.from_numpy(room_layout)
+                room_mask = room_layout[None, :, :].to(device)
+                
+                # 使用 generate_layout (与 generate_diffusion.py 一致)
+                bbox_params = network.generate_layout(
+                    room_mask=room_mask,
+                    num_points=config["network"]["sample_num_points"],
+                    point_dim=config["network"]["point_dim"],
+                    device=device,
+                    clip_denoised=True,
+                    batch_seeds=torch.arange(j, j+1),
+                )
+                
+                # bbox_params 是 dict，来自 delete_empty_from_network_samples
+                # 需要 post_process 进行 descale
+                if isinstance(bbox_params, dict):
+                    bbox_params_np = {}
+                    for k, v in bbox_params.items():
+                        if isinstance(v, torch.Tensor):
+                            bbox_params_np[k] = v.cpu().detach().numpy()
+                        else:
+                            bbox_params_np[k] = v
+                    boxes = dataset.post_process(bbox_params_np)
+                else:
+                    boxes = dataset.post_process(bbox_params)
+                
+                # 转换为 torch tensor
+                for k in boxes.keys():
+                    if isinstance(boxes[k], np.ndarray):
+                        boxes[k] = torch.from_numpy(boxes[k])
+                
+                # 确保 sizes 为正数
+                if "sizes" in boxes:
+                    boxes["sizes"] = torch.abs(boxes["sizes"])
+                
+                # 构造 bbox_params_t: [class_labels(C-2), translations(3), sizes(3), angles(1)]
+                bbox_params_t = torch.cat([
+                    boxes["class_labels"],
+                    boxes["translations"],
+                    boxes["sizes"],
+                    boxes["angles"]
+                ], dim=-1).cpu().numpy()
+                
+                # 获取渲染对象
+                renderables, trimesh_meshes, model_jids = get_textured_objects(
+                    bbox_params_t, objects_dataset, classes, 
+                    diffusion=True, no_texture=False
+                )
+                
+                # 渲染并保存
+                path_to_image = os.path.join(vis_dir, f"scene_{j:03d}.png")
+                utils.render(
+                    scene_top2down, renderables, 
+                    color=None, mode="shading", frame_path=path_to_image
+                )
+                print(f"  Generated: {path_to_image}")
+                
+            except Exception as e:
+                print(f"  Failed to render scene {j}: {e}")
+                import traceback
+                traceback.print_exc()
+    
+    print(f"Visualization saved to {vis_dir}")
+
+
+def generate_validation_ply(network, dataset, config, output_dir, epoch, device):
+    """
+    在validation阶段生成PLY文件 - 与 generate_diffusion.py 一致的逻辑
+    包含地板生成
+    """
+    import open3d as o3d
+    from scene_synthesis.utils import get_textured_objects
+    from scene_synthesis.datasets.threed_future_dataset import ThreedFutureDataset
+    from scene_synthesis.datasets import get_raw_dataset, filter_function
+    import utils
+    import trimesh
+    
+    # 创建输出目录
+    ply_dir = os.path.join(output_dir, f"ply_output/epoch_{epoch:05d}")
+    os.makedirs(ply_dir, exist_ok=True)
+    
+    # 加载 3D 模型库
+    project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    path_to_3d_models = os.path.join(project_root, "3d_front_processed/threed_future_model_bedroom.pkl")
+    if not os.path.exists(path_to_3d_models):
+        print(f"Warning: 3D model pkl not found at {path_to_3d_models}")
+        return
+    
+    try:
+        objects_dataset = ThreedFutureDataset.from_pickled_dataset(path_to_3d_models)
+    except Exception as e:
+        print(f"Warning: Failed to load 3D models: {e}")
+        return
+    
+    # 修正模型路径
+    model_base_dir = os.path.join(project_root, "dataset/3D-FUTURE-model")
+    for obj in objects_dataset.objects:
+        obj.path_to_models = model_base_dir
+
+    # 获取类别标签 (包含start/end)
+    classes = np.array(dataset.class_labels)
+    
+    # 加载原始数据集以获取地板信息
+    raw_dataset = None
+    try:
+        filter_fn = filter_function(config["data"], config["validation"].get("splits", ["test"]))
+        raw_dataset = get_raw_dataset(config["data"], filter_fn, split=config["validation"].get("splits", ["test"]))
+    except Exception as e:
+        print(f"  Warning: Could not load raw dataset for floor: {e}")
+    
+    # 只生成 1 个场景（加速）
+    num_sequences = config["validation"].get("ply_num_sequences", 1)
+    
+    network.eval()
+    with torch.no_grad():
+        for j in range(num_sequences):
+            try:
+                # 获取一个房间布局作为条件
+                sample = dataset[j % len(dataset)]
+                room_layout = sample["room_layout"]
+                if isinstance(room_layout, np.ndarray):
+                    room_layout = torch.from_numpy(room_layout)
+                room_mask = room_layout[None, :, :].to(device)
+                
+                # 使用 generate_layout (与 generate_diffusion.py 一致)
+                bbox_params = network.generate_layout(
+                    room_mask=room_mask,
+                    num_points=config["network"]["sample_num_points"],
+                    point_dim=config["network"]["point_dim"],
+                    device=device,
+                    clip_denoised=True,
+                    batch_seeds=torch.arange(j, j+1),
+                )
+                
+                # bbox_params 是 dict，来自 delete_empty_from_network_samples
+                # 需要 post_process 进行 descale
+                if isinstance(bbox_params, dict):
+                    bbox_params_np = {}
+                    for k, v in bbox_params.items():
+                        if isinstance(v, torch.Tensor):
+                            bbox_params_np[k] = v.cpu().detach().numpy()
+                        else:
+                            bbox_params_np[k] = v
+                    boxes = dataset.post_process(bbox_params_np)
+                else:
+                    boxes = dataset.post_process(bbox_params)
+                
+                # 转换为 torch tensor
+                for k in boxes.keys():
+                    if isinstance(boxes[k], np.ndarray):
+                        boxes[k] = torch.from_numpy(boxes[k])
+                
+                # 确保 sizes 为正数
+                if "sizes" in boxes:
+                    boxes["sizes"] = torch.abs(boxes["sizes"])
+                
+                # 构造 bbox_params_t: [class_labels(C-2), translations(3), sizes(3), angles(1)]
+                bbox_params_t = torch.cat([
+                    boxes["class_labels"],
+                    boxes["translations"],
+                    boxes["sizes"],
+                    boxes["angles"]
+                ], dim=-1).cpu().numpy()
+                
+                # 获取渲染对象
+                _, trimesh_meshes, _ = get_textured_objects(
+                    bbox_params_t, objects_dataset, classes, 
+                    diffusion=True, no_texture=True
+                )
+                
+                # 生成地板
+                floor_mesh = None
+                if raw_dataset is not None and len(raw_dataset) > 0:
+                    try:
+                        scene_idx = j % len(raw_dataset)
+                        current_scene = raw_dataset[scene_idx]
+                        _, tr_floor = utils.get_floor_plan_white(current_scene)
+                        floor_mesh = tr_floor
+                    except Exception as e:
+                        print(f"  Warning: Failed to generate floor: {e}")
+                
+                # 合并网格并保存 PLY (包含地板)
+                all_meshes = list(trimesh_meshes) if trimesh_meshes else []
+                if floor_mesh is not None:
+                    all_meshes.append(floor_mesh)
+                
+                if all_meshes:
+                    merged = utils.merge_meshes(all_meshes)
+                    ply_path = os.path.join(ply_dir, f"scene_{j:03d}.ply")
+                    
+                    # 使用 open3d 保存 (trimesh 对象不支持 export)
+                    import open3d as o3d
+                    import trimesh as tm
+                    try:
+                        # 尝试直接保存 trimesh 对象
+                        merged.export(ply_path, file_type='ply')
+                    except (AttributeError, TypeError):
+                        # 如果是 open3d 对象或者 export 失败，使用 open3d 保存
+                        try:
+                            o3d.io.write_triangle_mesh(ply_path, merged)
+                        except Exception as e:
+                            # 最后的方案：使用 trimesh 的内部方法
+                            if isinstance(merged, tm.Trimesh):
+                                merged.export(ply_path)
+                            else:
+                                raise
+                    
+                    vertices = merged.vertices
+                    print(f"  PLY saved: {ply_path}")
+                    print(f"    Vertices: {len(vertices)}, Faces: {len(merged.faces)}")
+                    print(f"    BBox: X[{vertices[:,0].min():.2f},{vertices[:,0].max():.2f}] "
+                          f"Y[{vertices[:,1].min():.2f},{vertices[:,1].max():.2f}] "
+                          f"Z[{vertices[:,2].min():.2f},{vertices[:,2].max():.2f}]")
+                else:
+                    print(f"  Warning: No meshes for scene {j}")
+                    
+            except Exception as e:
+                print(f"  Failed to generate PLY for scene {j}: {e}")
+                import traceback
+                traceback.print_exc()
+    
+    print(f"PLY files saved to {ply_dir}")
 
 
 if __name__ == "__main__":

@@ -268,7 +268,7 @@ def main(argv):
     scene_top2down.light = (0,4,0)
     scene_top2down.camera_matrix = Matrix44.orthogonal_projection(
         left=-3.1, right=3.1,
-        bottom=3.1, top=-3.1,
+        bottom=-3.1, top=3.1,
         near=0.1, far=6
     )
 

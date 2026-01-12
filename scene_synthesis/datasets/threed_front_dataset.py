@@ -411,9 +411,24 @@ class Scale(DatasetDecoratorBase):
                 continue
             
             else:
-                sample_params[k] = Scale.descale(
-                    v, bounds[k][0], bounds[k][1]
+                # CRITICAL: Clip model output to valid [-1, 1] range before descaling
+                v_clipped = np.clip(v, -1.0, 1.0)
+                
+                # DEBUG: Log descaling process for sizes
+                if k == "sizes" and len(v) > 0:
+                    print(f"\n[POST_PROCESS_DEBUG] Descaling sizes")
+                    print(f"  Input (model output, clipped): {v[0]}")
+                    print(f"  Bounds: [{bounds[k][0]}, {bounds[k][1]}]")
+                    print(f"  Formula: (x+1)/2 * (max-min) + min")
+                
+                descaled = Scale.descale(
+                    v_clipped, bounds[k][0], bounds[k][1]
                 )
+                
+                if k == "sizes" and len(descaled) > 0:
+                    print(f"  Output (descaled): {descaled[0]}")
+                
+                sample_params[k] = descaled
         return super().post_process(sample_params)
 
     @property
@@ -468,8 +483,10 @@ class Scale_CosinAngle(DatasetDecoratorBase):
                 continue
                 
             else:
+                # CRITICAL: Clip model output to valid [-1, 1] range before descaling
+                v_clipped = np.clip(v, -1.0, 1.0)
                 sample_params[k] = Scale.descale(
-                    v, bounds[k][0], bounds[k][1]
+                    v_clipped, bounds[k][0], bounds[k][1]
                 )
         return super().post_process(sample_params)
 
@@ -529,9 +546,30 @@ class Scale_CosinAngle_ObjfeatsNorm(DatasetDecoratorBase):
                 )
                 
             else:
+                # CRITICAL: Clip model output to valid [-1, 1] range before descaling
+                # Models may output out-of-range values causing negative/distorted sizes
+                v_original = v
+                v_clipped = np.clip(v, -1.0, 1.0)
+                
+                # Debug: check if clipping happened
+                if k == "sizes" and ((v_original < -1.0).any() or (v_original > 1.0).any()):
+                    print(f"[POST_PROCESS DEBUG] Clipping {k}:")
+                    print(f"  Original range: [{v_original.min():.4f}, {v_original.max():.4f}]")
+                    print(f"  Clipped range: [{v_clipped.min():.4f}, {v_clipped.max():.4f}]")
+                    print(f"  Out of bounds count: {((v_original < -1) | (v_original > 1)).sum()}")
+                
                 sample_params[k] = Scale.descale(
-                    v, bounds[k][0], bounds[k][1]
+                    v_clipped, bounds[k][0], bounds[k][1]
                 )
+                
+                # Debug: check descale result
+                if k == "sizes":
+                    descaled = sample_params[k]
+                    if (descaled < 0).any():
+                        print(f"[POST_PROCESS ERROR] Negative sizes after descale!")
+                        print(f"  Descaled range: [{descaled.min():.4f}, {descaled.max():.4f}]")
+                        print(f"  Negative count: {(descaled < 0).sum()}")
+                        
         return super().post_process(sample_params)
 
     @property
@@ -937,7 +975,147 @@ class Diffusion(DatasetDecoratorBase):
     @property
     def bbox_dims(self):
         return 7
+
+
+class DiffusionWithConditions(DatasetDecoratorBase):
+    """
+    扩展的 Diffusion 数据集，支持额外的条件：
+    1. 家具数量条件 (num_furniture): 场景中家具的数量
+    2. 空间利用率条件 (space_utilization): 家具体积 / 房间面积 的归一化值
     
+    这些条件可以在生成时控制场景的密集程度。
+    """
+    def __init__(self, dataset, room_size=36.0):
+        """
+        Args:
+            dataset: 基础数据集
+            room_size: 房间面积（平方米），用于计算空间利用率。默认6x6=36
+        """
+        super().__init__(dataset)
+        self.room_size = room_size
+        self._max_length = dataset.max_length
+    
+    @property
+    def max_length(self):
+        return self._max_length
+        
+    def _compute_furniture_volume(self, sizes):
+        """计算家具总体积"""
+        # sizes shape: (N, 3) = [width, height, depth]
+        volumes = sizes[:, 0] * sizes[:, 1] * sizes[:, 2]
+        return volumes.sum()
+    
+    def _compute_space_utilization(self, sizes, room_layout=None):
+        """
+        计算空间利用率
+        返回值范围 [0, 1]，0=空旷，1=充满
+        """
+        total_volume = self._compute_furniture_volume(sizes)
+        
+        # 使用房间地板面积 * 估计高度作为房间体积
+        # 或者使用 room_layout 计算实际面积
+        if room_layout is not None:
+            # room_layout shape: (1, H, W) or (H, W)
+            if len(room_layout.shape) == 3:
+                room_mask = room_layout[0]
+            else:
+                room_mask = room_layout
+            # 计算房间面积（像素数 / 总像素数 * room_size）
+            room_area = (room_mask > 0.5).sum() / room_mask.size * self.room_size
+        else:
+            room_area = self.room_size
+        
+        # 假设平均高度2.5米，计算体积利用率
+        room_volume = room_area * 2.5
+        utilization = total_volume / (room_volume + 1e-6)
+        
+        # 裁剪到 [0, 1] 范围
+        utilization = np.clip(utilization, 0.0, 1.0)
+        
+        return utilization
+        
+    def __getitem__(self, idx):
+        sample_params = self._dataset[idx]
+        max_length = self.max_length
+
+        # 获取原始家具数量
+        num_furniture = sample_params["class_labels"].shape[0]
+        sample_params["length"] = num_furniture
+        
+        # === 新增条件1：家具数量 (归一化到 [0, 1]) ===
+        # 假设最大家具数量是 max_length
+        num_furniture_norm = num_furniture / max_length
+        sample_params["num_furniture"] = np.array([num_furniture_norm], dtype=np.float32)
+        sample_params["num_furniture_raw"] = np.array([num_furniture], dtype=np.int32)
+        
+        # === 新增条件2：空间利用率 ===
+        sizes = sample_params.get("sizes", None)
+        room_layout = sample_params.get("room_layout", None)
+        if sizes is not None:
+            space_util = self._compute_space_utilization(sizes, room_layout)
+        else:
+            space_util = 0.5  # 默认中等
+        sample_params["space_utilization"] = np.array([space_util], dtype=np.float32)
+        
+        sample_params_target = {}
+        # Compute the target from the input
+        for k, v in sample_params.items():
+            if k in ["room_layout", "length", "num_furniture", "num_furniture_raw", "space_utilization"]:
+                pass
+
+            elif k == "relations" or k == "description" or k == "desc_emb":
+                pass
+
+            elif k == "class_labels":
+                class_labels = np.copy(v)
+                # Delete the start label 
+                new_class_labels = np.concatenate([class_labels[:, :-2], class_labels[:, -1:]], axis=-1)
+                L, C = new_class_labels.shape
+                # Pad the end label in the end of each sequence
+                end_label = np.eye(C)[-1]
+                sample_params_target[k] = np.vstack([
+                    new_class_labels, np.tile(end_label[None, :], [max_length - L, 1])
+                ]).astype(np.float32) * 2.0 - 1.0 
+
+            else:
+                p = np.copy(v)
+                L, C = p.shape
+                sample_params_target[k] = np.vstack([p, np.tile(np.zeros(C)[None, :], [max_length - L, 1])]).astype(np.float32)
+
+        sample_params.update(sample_params_target)
+
+        return sample_params
+    
+    def collate_fn(self, samples):
+        samples = list(filter(lambda x: x is not None, samples))
+        return dataloader.default_collate(samples)
+
+    @property
+    def bbox_dims(self):
+        return 7
+    
+
+class ScaleAugmentation(DatasetDecoratorBase):
+    def __init__(self, dataset, min_scale=0.9, max_scale=1.1):
+        super().__init__(dataset)
+        self._min_scale = min_scale
+        self._max_scale = max_scale
+
+    def __getitem__(self, idx):
+        sample_params = self._dataset[idx]
+        
+        # Random scale factor
+        scale = np.random.uniform(self._min_scale, self._max_scale)
+        
+        for k, v in sample_params.items():
+            if k == "translations":
+                sample_params[k] = v * scale
+            elif k == "sizes":
+                sample_params[k] = v * scale
+            # angles, class_labels, etc. don't change with uniform scaling
+            
+        return sample_params
+
 
 def dataset_encoding_factory(
     name,
@@ -1014,6 +1192,9 @@ def dataset_encoding_factory(
             elif aug_type == "jitter":
                 print("Applying jittering augmentations")
                 dataset_collection = Jitter(dataset_collection)
+            elif aug_type == "scale":
+                print("Applying scale augmentations")
+                dataset_collection = ScaleAugmentation(dataset_collection)
 
     if "textfix" in name:
         print("add text into input dict for evalation")
@@ -1048,12 +1229,18 @@ def dataset_encoding_factory(
         if "eval" in name:
             return dataset_collection
         elif "wocm_no_prm" in name:
+            if "cond" in name:
+                # 使用带条件的 Diffusion 数据集
+                return DiffusionWithConditions(dataset_collection)
             return Diffusion(dataset_collection)
         elif "wocm" in name:
             dataset_collection = Permutation(
                 dataset_collection,
                 permute_keys,
             )
+            if "cond" in name:
+                # 使用带条件的 Diffusion 数据集
+                return DiffusionWithConditions(dataset_collection)
             return Diffusion(dataset_collection)
         
     # for autoregressive model

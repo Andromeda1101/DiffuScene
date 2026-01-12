@@ -13,10 +13,11 @@ THREED_FUTURE_MODELS_DIR="../dataset/3D-FUTURE-model"
 EXP_DIR="../pretrained"
 
 # 生成参数
-NUM_SEQUENCES=100  # 生成场景数量，建议至少100个以获得可靠的评估结果
+NUM_SEQUENCES=1000  # 生成场景数量
 
 # 评估参数
-NUM_SAMPLES=5000  # 用于precision/recall计算的样本数
+# NUM_SAMPLES应该小于等于生成的图像数量
+NUM_SAMPLES=1000  # 用于precision/recall计算的样本数
 BATCH_SIZE=50
 
 echo "======================================"
@@ -40,183 +41,180 @@ fi
 echo "✓ 依赖检查通过"
 
 # ============ 评估 Bedrooms ============
-echo ""
-echo "======================================"
-echo "开始评估: Bedrooms"
-echo "======================================"
+# echo ""
+# echo "======================================"
+# echo "开始评估: Bedrooms"
+# echo "======================================"
 
-CONFIG_FILE="../config/uncond/diffusion_bedrooms_instancond_lat32_v.yaml"
-EXP_NAME="bedrooms_uncond"
-MODEL_CHECKPOINT="${PRETRAINED_MODEL_DIR}/${EXP_NAME}/model_30000"
-PICKLED_DATA="../3d_front_processed/threed_future_model_bedroom.pkl"
-SPLITS_CSV="../config/bedroom_threed_front_splits.csv"
-REAL_IMAGES_DIR="../3d_front_processed/bedrooms_objfeats_32_64"
-OUTPUT_DIR="$EXP_DIR/$EXP_NAME/"
-G_DIR="$EXP_DIR/$EXP_NAME/gen_top2down_notexture_nofloor"
+# CONFIG_FILE="../config/uncond/diffusion_bedrooms_instancond_lat32_v.yaml"
+# EXP_NAME="bedrooms_uncond"
+# MODEL_CHECKPOINT="${PRETRAINED_MODEL_DIR}/${EXP_NAME}/model_30000"
+# PICKLED_DATA="../3d_front_processed/threed_future_model_bedroom.pkl"
+# SPLITS_CSV="../config/bedroom_threed_front_splits.csv"
+# REAL_IMAGES_DIR="../3d_front_processed/bedrooms_objfeats_32_64"
+# OUTPUT_DIR="$EXP_DIR/$EXP_NAME/"
+# G_DIR="$EXP_DIR/$EXP_NAME/gen_top2down_notexture_nofloor"
 
-# 检查必要文件
-if [ ! -f "${CONFIG_FILE}" ]; then
-    echo "错误: 配置文件不存在: ${CONFIG_FILE}"
-    exit 1
-fi
+# # 检查必要文件
+# if [ ! -f "${CONFIG_FILE}" ]; then
+#     echo "错误: 配置文件不存在: ${CONFIG_FILE}"
+#     exit 1
+# fi
 
-if [ ! -f "${MODEL_CHECKPOINT}" ]; then
-    echo "错误: 模型检查点不存在: ${MODEL_CHECKPOINT}"
-    exit 1
-fi
+# if [ ! -f "${MODEL_CHECKPOINT}" ]; then
+#     echo "错误: 模型检查点不存在: ${MODEL_CHECKPOINT}"
+#     exit 1
+# fi
 
-echo "[Bedrooms Step 1/3] 生成场景并渲染图像..."
-mkdir -p "${G_DIR}"
+# echo "[Bedrooms Step 1/3] 生成场景并渲染图像..."
+# mkdir -p "${G_DIR}"
 
-xvfb-run -a python generate_diffusion.py \
-    $CONFIG_FILE \
-    $G_DIR \
-    "${PICKLED_DATA}" \
-    --weight_file "${MODEL_CHECKPOINT}" \
-    --n_sequences ${NUM_SEQUENCES} \
-    --render_top2down \
-    --without_screen \
-    --no_texture \
-    --without_floor \
-    --clip_denoised \
-    --retrive_objfeats \
-    --path_to_3d_future_models_dir "${THREED_FUTURE_MODELS_DIR}"
+# xvfb-run -a python generate_diffusion.py \
+#     $CONFIG_FILE \
+#     $G_DIR \
+#     "${PICKLED_DATA}" \
+#     --weight_file "${MODEL_CHECKPOINT}" \
+#     --n_sequences ${NUM_SEQUENCES} \
+#     --render_top2down \
+#     --without_screen \
+#     --no_texture \
+#     --without_floor \
+#     --clip_denoised \
+#     --retrive_objfeats \
+#     --path_to_3d_future_models_dir "${THREED_FUTURE_MODELS_DIR}"
 
-GENERATED_COUNT=$(find "${G_DIR}" -name "*.png" | wc -l)
-echo "✓ 成功生成 ${GENERATED_COUNT} 张渲染图像"
 
-echo "[Bedrooms Step 2/3] 计算 FID 和 KID 分数..."
-python compute_fid_scores.py \
-    "${REAL_IMAGES_DIR}" \
-    "${G_DIR}" \
-    "${SPLITS_CSV}" \
-    > "${OUTPUT_DIR}/fid_kid_results.txt"
+# echo "[Bedrooms Step 2/3] 计算 FID 和 KID 分数..."
+# python compute_fid_scores.py \
+#     "${REAL_IMAGES_DIR}" \
+#     "${G_DIR}" \
+#     "${SPLITS_CSV}" \
+#     > "${OUTPUT_DIR}/fid_kid_results.txt"
 
-echo "[Bedrooms Step 3/3] 计算 Precision 和 Recall..."
-python improved_precision_recall.py \
-    "${REAL_IMAGES_DIR}" \
-    "${G_DIR}" \
-    "${SPLITS_CSV}" \
-    --batch_size ${BATCH_SIZE} \
-    --num_samples ${NUM_SAMPLES} \
-    > "${OUTPUT_DIR}/precision_recall_results.txt"
+# echo "[Bedrooms Step 3/3] 计算 Precision 和 Recall..."
+# python improved_precision_recall.py \
+#     "${REAL_IMAGES_DIR}" \
+#     "${G_DIR}" \
+#     "${SPLITS_CSV}" \
+#     --batch_size ${BATCH_SIZE} \
+#     --num_samples ${NUM_SAMPLES} \
+#     > "${OUTPUT_DIR}/precision_recall_results.txt"
 
-# 生成报告
-REPORT_FILE="${OUTPUT_DIR}/evaluation_report.txt"
-cat > "${REPORT_FILE}" << EOF
-====================================
-DiffuScene 评估报告 - Bedrooms
-====================================
-生成时间: $(date)
-实验名称: ${EXP_NAME}
-配置文件: ${CONFIG_FILE}
-模型检查点: ${MODEL_CHECKPOINT}
-生成场景数: ${NUM_SEQUENCES}
-生成图像数: ${GENERATED_COUNT}
+# # 生成报告
+# REPORT_FILE="${OUTPUT_DIR}/evaluation_report.txt"
+# cat > "${REPORT_FILE}" << EOF
+# ====================================
+# DiffuScene 评估报告 - Bedrooms
+# ====================================
+# 生成时间: $(date)
+# 实验名称: ${EXP_NAME}
+# 配置文件: ${CONFIG_FILE}
+# 模型检查点: ${MODEL_CHECKPOINT}
+# 生成场景数: ${NUM_SEQUENCES}
 
-====================================
-FID 和 KID 分数
-====================================
-EOF
-cat "${OUTPUT_DIR}/fid_kid_results.txt" >> "${REPORT_FILE}"
-cat >> "${REPORT_FILE}" << EOF
+# ====================================
+# FID 和 KID 分数
+# ====================================
+# EOF
+# cat "${OUTPUT_DIR}/fid_kid_results.txt" >> "${REPORT_FILE}"
+# cat >> "${REPORT_FILE}" << EOF
 
-====================================
-Precision 和 Recall
-====================================
-EOF
-cat "${OUTPUT_DIR}/precision_recall_results.txt" >> "${REPORT_FILE}"
+# ====================================
+# Precision 和 Recall
+# ====================================
+# EOF
+# cat "${OUTPUT_DIR}/precision_recall_results.txt" >> "${REPORT_FILE}"
 
-echo "✓ Bedrooms 评估完成: ${OUTPUT_DIR}"
+# echo "✓ Bedrooms 评估完成: ${OUTPUT_DIR}"
 
 # ============ 评估 Diningrooms ============
-echo ""
-echo "======================================"
-echo "开始评估: Diningrooms"
-echo "======================================"
+# echo ""
+# echo "======================================"
+# echo "开始评估: Diningrooms"
+# echo "======================================"
 
-CONFIG_FILE="../config/uncond/diffusion_diningrooms_instancond_lat32_v.yaml"
-EXP_NAME="diningrooms_uncond"
-MODEL_CHECKPOINT="${PRETRAINED_MODEL_DIR}/${EXP_NAME}/model_82000"
-PICKLED_DATA="../3d_front_processed/threed_future_model_diningroom.pkl"
-SPLITS_CSV="../config/diningroom_threed_front_splits.csv"
-REAL_IMAGES_DIR="../3d_front_processed/diningrooms_objfeats_32_64"
-OUTPUT_DIR="$EXP_DIR/$EXP_NAME/"
-G_DIR="$EXP_DIR/$EXP_NAME/gen_top2down_notexture_nofloor"
+# CONFIG_FILE="../config/uncond/diffusion_diningrooms_instancond_lat32_v.yaml"
+# EXP_NAME="diningrooms_uncond"
+# MODEL_CHECKPOINT="${PRETRAINED_MODEL_DIR}/${EXP_NAME}/model_82000"
+# PICKLED_DATA="../3d_front_processed/threed_future_model_diningroom.pkl"
+# SPLITS_CSV="../config/diningroom_threed_front_splits.csv"
+# REAL_IMAGES_DIR="../3d_front_processed/diningrooms_objfeats_32_64"
+# OUTPUT_DIR="$EXP_DIR/$EXP_NAME/"
+# G_DIR="$EXP_DIR/$EXP_NAME/gen_top2down_notexture_nofloor"
 
-if [ ! -f "${CONFIG_FILE}" ]; then
-    echo "错误: 配置文件不存在: ${CONFIG_FILE}"
-    exit 1
-fi
+# if [ ! -f "${CONFIG_FILE}" ]; then
+#     echo "错误: 配置文件不存在: ${CONFIG_FILE}"
+#     exit 1
+# fi
 
-if [ ! -f "${MODEL_CHECKPOINT}" ]; then
-    echo "错误: 模型检查点不存在: ${MODEL_CHECKPOINT}"
-    exit 1
-fi
+# if [ ! -f "${MODEL_CHECKPOINT}" ]; then
+#     echo "错误: 模型检查点不存在: ${MODEL_CHECKPOINT}"
+#     exit 1
+# fi
 
-echo "[Diningrooms Step 1/3] 生成场景并渲染图像..."
-mkdir -p "${G_DIR}"
+# echo "[Diningrooms Step 1/3] 生成场景并渲染图像..."
+# mkdir -p "${G_DIR}"
 
-xvfb-run -a python generate_diffusion.py \
-    $CONFIG_FILE \
-    $G_DIR \
-    "${PICKLED_DATA}" \
-    --weight_file "${MODEL_CHECKPOINT}" \
-    --n_sequences ${NUM_SEQUENCES} \
-    --render_top2down \
-    --without_screen \
-    --no_texture \
-    --without_floor \
-    --clip_denoised \
-    --retrive_objfeats \
-    --path_to_3d_future_models_dir "${THREED_FUTURE_MODELS_DIR}"
+# xvfb-run -a python generate_diffusion.py \
+#     $CONFIG_FILE \
+#     $G_DIR \
+#     "${PICKLED_DATA}" \
+#     --weight_file "${MODEL_CHECKPOINT}" \
+#     --n_sequences ${NUM_SEQUENCES} \
+#     --render_top2down \
+#     --without_screen \
+#     --no_texture \
+#     --without_floor \
+#     --clip_denoised \
+#     --retrive_objfeats \
+#     --path_to_3d_future_models_dir "${THREED_FUTURE_MODELS_DIR}"
 
-GENERATED_COUNT=$(find "${G_DIR}" -name "*.png" | wc -l)
-echo "✓ 成功生成 ${GENERATED_COUNT} 张渲染图像"
+# GENERATED_COUNT=$(find "${G_DIR}" -name "*.png" | wc -l)
+# echo "✓ 成功生成 ${GENERATED_COUNT} 张渲染图像"
 
-echo "[Diningrooms Step 2/3] 计算 FID 和 KID 分数..."
-python compute_fid_scores.py \
-    "${REAL_IMAGES_DIR}" \
-    "${G_DIR}" \
-    "${SPLITS_CSV}" \
-    > "${OUTPUT_DIR}/fid_kid_results.txt"
+# echo "[Diningrooms Step 2/3] 计算 FID 和 KID 分数..."
+# python compute_fid_scores.py \
+#     "${REAL_IMAGES_DIR}" \
+#     "${G_DIR}" \
+#     "${SPLITS_CSV}" \
+#     > "${OUTPUT_DIR}/fid_kid_results.txt"
 
-echo "[Diningrooms Step 3/3] 计算 Precision 和 Recall..."
-python improved_precision_recall.py \
-    "${REAL_IMAGES_DIR}" \
-    "${G_DIR}" \
-    "${SPLITS_CSV}" \
-    --batch_size ${BATCH_SIZE} \
-    --num_samples ${NUM_SAMPLES} \
-    > "${OUTPUT_DIR}/precision_recall_results.txt"
+# echo "[Diningrooms Step 3/3] 计算 Precision 和 Recall..."
+# python improved_precision_recall.py \
+#     "${REAL_IMAGES_DIR}" \
+#     "${G_DIR}" \
+#     "${SPLITS_CSV}" \
+#     --batch_size ${BATCH_SIZE} \
+#     --num_samples ${NUM_SAMPLES} \
+#     > "${OUTPUT_DIR}/precision_recall_results.txt"
 
-# 生成报告
-REPORT_FILE="${OUTPUT_DIR}/evaluation_report.txt"
-cat > "${REPORT_FILE}" << EOF
-====================================
-DiffuScene 评估报告 - Diningrooms
-====================================
-生成时间: $(date)
-实验名称: ${EXP_NAME}
-配置文件: ${CONFIG_FILE}
-模型检查点: ${MODEL_CHECKPOINT}
-生成场景数: ${NUM_SEQUENCES}
-生成图像数: ${GENERATED_COUNT}
+# # 生成报告
+# REPORT_FILE="${OUTPUT_DIR}/evaluation_report.txt"
+# cat > "${REPORT_FILE}" << EOF
+# ====================================
+# DiffuScene 评估报告 - Diningrooms
+# ====================================
+# 生成时间: $(date)
+# 实验名称: ${EXP_NAME}
+# 配置文件: ${CONFIG_FILE}
+# 模型检查点: ${MODEL_CHECKPOINT}
+# 生成场景数: ${NUM_SEQUENCES}
+# 生成图像数: ${GENERATED_COUNT}
 
-====================================
-FID 和 KID 分数
-====================================
-EOF
-cat "${OUTPUT_DIR}/fid_kid_results.txt" >> "${REPORT_FILE}"
-cat >> "${REPORT_FILE}" << EOF
+# ====================================
+# FID 和 KID 分数
+# ====================================
+# EOF
+# cat "${OUTPUT_DIR}/fid_kid_results.txt" >> "${REPORT_FILE}"
+# cat >> "${REPORT_FILE}" << EOF
 
-====================================
-Precision 和 Recall
-====================================
-EOF
-cat "${OUTPUT_DIR}/precision_recall_results.txt" >> "${REPORT_FILE}"
+# ====================================
+# Precision 和 Recall
+# ====================================
+# EOF
+# cat "${OUTPUT_DIR}/precision_recall_results.txt" >> "${REPORT_FILE}"
 
-echo "✓ Diningrooms 评估完成: ${OUTPUT_DIR}"
+# echo "✓ Diningrooms 评估完成: ${OUTPUT_DIR}"
 
 # ============ 评估 Livingrooms ============
 echo ""
@@ -260,24 +258,12 @@ xvfb-run -a python generate_diffusion.py \
     --retrive_objfeats \
     --path_to_3d_future_models_dir "${THREED_FUTURE_MODELS_DIR}"
 
-GENERATED_COUNT=$(find "${G_DIR}" -name "*.png" | wc -l)
-echo "✓ 成功生成 ${GENERATED_COUNT} 张渲染图像"
-
 echo "[Livingrooms Step 2/3] 计算 FID 和 KID 分数..."
 python compute_fid_scores.py \
     "${REAL_IMAGES_DIR}" \
     "${G_DIR}" \
     "${SPLITS_CSV}" \
     > "${OUTPUT_DIR}/fid_kid_results.txt"
-
-echo "[Livingrooms Step 3/3] 计算 Precision 和 Recall..."
-python improved_precision_recall.py \
-    "${REAL_IMAGES_DIR}" \
-    "${G_DIR}" \
-    "${SPLITS_CSV}" \
-    --batch_size ${BATCH_SIZE} \
-    --num_samples ${NUM_SAMPLES} \
-    > "${OUTPUT_DIR}/precision_recall_results.txt"
 
 # 生成报告
 REPORT_FILE="${OUTPUT_DIR}/evaluation_report.txt"
@@ -290,7 +276,6 @@ DiffuScene 评估报告 - Livingrooms
 配置文件: ${CONFIG_FILE}
 模型检查点: ${MODEL_CHECKPOINT}
 生成场景数: ${NUM_SEQUENCES}
-生成图像数: ${GENERATED_COUNT}
 
 ====================================
 FID 和 KID 分数

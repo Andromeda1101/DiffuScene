@@ -19,3 +19,6 @@ pretrained_diffusion/
 
 dataset/
 outputs/
+
+wandb/
+ATISS_exps/

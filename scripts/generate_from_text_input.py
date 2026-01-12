@@ -55,6 +55,27 @@ def read_text_from_file(file_path):
         return None
 
 
+def interactive_text_input():
+    """Interactive text input for command-line mode."""
+    print("\n" + "="*80)
+    print("Interactive Text Input Mode")
+    print("="*80)
+    print("Enter your scene description (or 'quit' to exit):")
+    print("Tip: Describe the room type and furniture you want")
+    print("-"*80)
+    
+    text = input("> ").strip()
+    
+    if text.lower() in ['quit', 'exit', 'q']:
+        return None
+    
+    if not text:
+        print("Warning: Empty input. Please enter a description.")
+        return interactive_text_input()
+    
+    return text
+
+
 def read_texts_from_directory(dir_path):
     """Read all .txt files from a directory."""
     texts = []
@@ -123,6 +144,11 @@ def main(argv):
         "--text_dir",
         type=str,
         help="Path to a directory containing multiple .txt files for batch generation"
+    )
+    text_group.add_argument(
+        "--commandline",
+        action="store_true",
+        help="Interactive command-line mode for continuous text input"
     )
     
     # Feature toggle
@@ -236,9 +262,15 @@ def main(argv):
 
     # Prepare text inputs
     text_inputs = []
+    interactive_mode = False
     
     if args.enable_text_input:
-        if args.text:
+        if args.commandline:
+            # Interactive command-line mode
+            interactive_mode = True
+            print("Starting interactive command-line mode...")
+            
+        elif args.text:
             # Command-line text input
             text_inputs.append({
                 'text': args.text,
@@ -273,7 +305,7 @@ def main(argv):
                 item['source'] = 'directory'
         else:
             print("Warning: --enable_text_input is set but no text input provided.")
-            print("Please provide --text, --text_file, or --text_dir")
+            print("Please provide --text, --text_file, --text_dir, or --commandline")
             return
     else:
         # Use default dataset descriptions (original behavior)
@@ -348,7 +380,7 @@ def main(argv):
         scene_top2down.light = (0,4,0)
         scene_top2down.camera_matrix = Matrix44.orthogonal_projection(
             left=-3.1, right=3.1,
-            bottom=3.1, top=-3.1,
+            bottom=-3.1, top=3.1,
             near=0.1, far=6
         )
 
@@ -363,7 +395,156 @@ def main(argv):
                 given_scene_id = i
 
     # Generation loop
-    if text_inputs is not None:
+    if interactive_mode:
+        # Interactive command-line mode
+        print("\n" + "="*80)
+        print("Interactive Scene Generation Mode")
+        print("="*80)
+        print("Models loaded successfully!")
+        print("You can now enter text descriptions to generate scenes.")
+        print("Type 'quit' or 'exit' to stop.")
+        print("="*80 + "\n")
+        
+        total_generations = 0
+        session_start_time = datetime.now()
+        
+        while True:
+            # Get text input interactively
+            text_description = interactive_text_input()
+            
+            if text_description is None:
+                print("\nExiting interactive mode...")
+                break
+            
+            print(f"\nGenerating {args.n_sequences} scene(s) for: \"{text_description}\"")
+            print("-"*80)
+            
+            # Create subdirectory for this text input
+            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            safe_text = "".join(c if c.isalnum() or c in (' ', '_') else '_' for c in text_description[:50])
+            safe_text = safe_text.strip().replace(' ', '_')
+            text_output_dir = os.path.join(
+                args.output_directory,
+                f"{timestamp}_{safe_text}"
+            )
+            os.makedirs(text_output_dir, exist_ok=True)
+            
+            # Save the input text
+            input_text_file = os.path.join(text_output_dir, "input_text.txt")
+            with open(input_text_file, 'w', encoding='utf-8') as f:
+                f.write(text_description)
+            
+            generation_start_time = datetime.now()
+            
+            for seq_i in range(args.n_sequences):
+                # Select scene for floor plan
+                scene_idx = given_scene_id or np.random.choice(len(dataset))
+                current_scene = raw_dataset[scene_idx]
+                
+                print(f"  [{seq_i + 1}/{args.n_sequences}] Generating scene using floor plan from {current_scene.scene_id}...")
+                
+                # Get floor plan
+                floor_plan, tr_floor, room_mask = floor_plan_from_scene(
+                    current_scene, args.path_to_floor_plan_textures, no_texture=args.no_texture
+                )
+                
+                # Generate layout with custom text
+                bbox_params = network.generate_layout(
+                    room_mask=room_mask.to(device),
+                    num_points=config["network"]["sample_num_points"],
+                    point_dim=config["network"]["point_dim"],
+                    text=text_description,
+                    device=device,
+                    clip_denoised=args.clip_denoised,
+                    batch_seeds=torch.arange(total_generations, total_generations+1),
+                )
+                
+                boxes = dataset.post_process(bbox_params)
+                bbox_params_t = torch.cat([
+                    boxes["class_labels"],
+                    boxes["translations"],
+                    boxes["sizes"],
+                    boxes["angles"]
+                ], dim=-1).cpu().numpy()
+                
+                # Get textured objects
+                if args.retrive_objfeats:
+                    objfeats = boxes["objfeats"].cpu().numpy()
+                    renderables, trimesh_meshes, model_jids = get_textured_objects_based_on_objfeats(
+                        bbox_params_t, objects_dataset, classes, diffusion=True,
+                        no_texture=args.no_texture, query_objfeats=objfeats
+                    )
+                else:
+                    renderables, trimesh_meshes, model_jids = get_textured_objects(
+                        bbox_params_t, objects_dataset, classes, diffusion=True,
+                        no_texture=args.no_texture
+                    )
+                
+                if not args.without_floor:
+                    renderables += floor_plan
+                    trimesh_meshes += tr_floor
+                
+                # Render top-down view
+                image_filename = None
+                if args.render_top2down:
+                    image_filename = f"seq_{seq_i:03d}_{current_scene.scene_id}.png"
+                    path_to_image = os.path.join(text_output_dir, image_filename)
+                    render_top2down(
+                        scene_top2down,
+                        renderables,
+                        color=None,
+                        mode="shading",
+                        frame_path=path_to_image,
+                    )
+                    print(f"    ✓ Saved: {image_filename}")
+                
+                # Save mesh
+                mesh_filename = None
+                if args.save_mesh and trimesh_meshes is not None:
+                    mesh_filename = f"seq_{seq_i:03d}_{current_scene.scene_id}{args.mesh_format}"
+                    path_to_mesh = os.path.join(text_output_dir, mesh_filename)
+                    whole_scene_mesh = merge_meshes(trimesh_meshes)
+                    o3d.io.write_triangle_mesh(path_to_mesh, whole_scene_mesh)
+                    print(f"    ✓ Saved: {mesh_filename}")
+                
+                # Save generation record
+                if args.save_records:
+                    record_data = {
+                        'timestamp': generation_start_time.isoformat(),
+                        'session_generation_index': total_generations,
+                        'sequence_index': seq_i,
+                        'input_text': text_description,
+                        'text_source': 'interactive_commandline',
+                        'scene_id': str(current_scene.scene_id),
+                        'floor_plan_scene_idx': scene_idx,
+                        'num_objects': int(bbox_params_t.shape[1] if len(bbox_params_t.shape) == 3 else bbox_params_t.shape[0]),
+                        'output_image': image_filename,
+                        'output_mesh': mesh_filename,
+                        'output_directory': text_output_dir,
+                    }
+                    save_generation_record(args.output_directory, record_data)
+                
+                total_generations += 1
+            
+            generation_end_time = datetime.now()
+            duration = (generation_end_time - generation_start_time).total_seconds()
+            
+            print(f"\n✓ Completed {args.n_sequences} scene(s) in {duration:.2f}s")
+            print(f"  Output: {text_output_dir}")
+            print("\n" + "="*80 + "\n")
+        
+        # Session summary
+        session_end_time = datetime.now()
+        session_duration = (session_end_time - session_start_time).total_seconds()
+        print("\n" + "="*80)
+        print("Session Summary")
+        print("="*80)
+        print(f"Total scenes generated: {total_generations}")
+        print(f"Session duration: {session_duration:.2f} seconds")
+        print(f"Results saved to: {args.output_directory}")
+        print("="*80 + "\n")
+        
+    elif text_inputs is not None:
         # Custom text input mode
         total_generations = 0
         
@@ -586,7 +767,3 @@ def main(argv):
                 path_to_scene = os.path.join(path_to_objs, filename + args.mesh_format)
                 whole_scene_mesh = merge_meshes(trimesh_meshes)
                 o3d.io.write_triangle_mesh(path_to_scene, whole_scene_mesh)
-
-
-if __name__ == "__main__":
-    main(sys.argv[1:])

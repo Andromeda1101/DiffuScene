@@ -1,0 +1,111 @@
+data:
+    dataset_type: "cached_threedfront"
+    encoding_type: "cached_diffusion_cosin_angle_objfeatsnorm_lat32_wocm"
+    dataset_directory: "../3d_front_processed/bedrooms_objfeats_32_64"
+    annotation_file: "../config/bedroom_threed_front_splits.csv"
+    path_to_invalid_scene_ids: "../config/invalid_threed_front_rooms.txt"
+    path_to_invalid_bbox_jids: "../config/black_list.txt"
+    augmentations: ["fixed_rotations", "jitter", "scale"]
+    filter_fn: "threed_front_bedroom"
+    train_stats: "dataset_stats.txt"
+    room_layout_size: "64,64"
+
+network:
+    type: "diffusion_scene_layout_ddpm"
+    net_type: "unet1d"
+
+    point_dim: 62
+    latent_dim: 0
+    room_mask_condition: false
+    sample_num_points: 12
+
+    objectness_dim: 0
+    class_dim: 22
+    angle_dim: 2
+    objfeat_dim: 32
+
+    learnable_embedding: true
+    instance_condition: true
+    instance_emb_dim: 128
+
+    diffusion_kwargs:
+        schedule_type: 'linear'
+        beta_start: 0.0001
+        beta_end: 0.02
+        time_num: 1000 
+        loss_type: 'mse'
+        model_mean_type: 'v'
+        model_var_type: 'fixedsmall'
+        loss_separate: true
+        loss_iou: true
+        train_stats_file: "../3d_front_processed/bedrooms_objfeats_32_64/dataset_stats.txt"
+        
+        # ===== Aspect Ratio Test Configuration V3 =====
+        use_constraint_loss: true
+        constraint_weight: 0.1          # Scale all constraints down
+        
+        # 启用碰撞约束（适中权重）
+        strict_collision_weight: 2.0    # 碰撞检测权重
+        strict_penetration_weight: 1.5  # 穿透惩罚权重
+        strict_boundary_weight: 0.1     # 旧的边界约束禁用
+        
+        # 其他约束（由专门的 loss 处理）
+        range_constraint_weight: 0.2    # 启用范围约束，防止归一化空间越界
+        size_reg_weight: 0.5            # 启用尺寸正则化，防止过度缩放
+        
+        # 宽高比约束（防止比例失真）
+        aspect_ratio_weight: 1.5        # 增加权重，配合碰撞损失平衡
+        
+        # 软边界约束（防止家具超出房间范围）
+        soft_boundary_weight: 0.3       # 适中的权重，防止训练不稳定
+
+    net_kwargs:
+        dim: 512
+        dim_mults: [1, 1, 1, 1]
+        channels: 62 
+        objectness_dim: 0
+        class_dim: 22
+        angle_dim: 2
+        objfeat_dim: 32
+        context_dim: 0
+        instanclass_dim: 128 
+        seperate_all: true
+        use_full_attention: true
+
+feature_extractor:
+    name: "resnet18"
+    feature_size: 64
+    freeze_bn: true
+    input_channels: 1
+
+training:
+    splits: ["train", "val"]
+    epochs: 10010
+    steps_per_epoch: 500
+    batch_size: 128
+    save_frequency: 200
+    max_grad_norm: 500
+    optimizer: Adam
+    weight_decay: 0.0
+    schedule: 'step'
+    lr: 0.0001
+    lr_step: 100
+    lr_decay: 0.9
+
+validation:
+    splits: ["test"]
+    frequency: 10
+    batch_size: 128
+    gen_traj: false
+    num_step: 100
+    gen_gt: false
+    gen_prob_map: false
+    # ===== 可视化和PLY生成 =====
+    gen_visualization: true
+    gen_ply: true
+    vis_num_sequences: 1      # 改为1加速
+    ply_num_sequences: 1      # 改为1加速
+
+logger:
+    type: "wandb"
+    project: "diffuscene"

@@ -246,7 +246,7 @@ def scene_from_args(args):
     scene.light = args.camera_position
     scene.camera_matrix = Matrix44.orthogonal_projection(
         left=-args.room_side, right=args.room_side,
-        bottom=args.room_side, top=-args.room_side,
+        bottom=-args.room_side, top=args.room_side,
         near=0.1, far=6
     )
     return scene
@@ -297,7 +297,12 @@ def merge_meshes(meshes):
     for i in range(len(meshes)):
         num_vertices += np.asarray(meshes[i].vertices).shape[0]
         num_triangles += np.asarray(meshes[i].faces).shape[0]
-        num_vertex_colors += np.asarray(meshes[i].visual.vertex_colors/255.0).shape[0]
+        # Handle both vertex colors and textured meshes
+        if hasattr(meshes[i].visual, 'vertex_colors'):
+            num_vertex_colors += np.asarray(meshes[i].visual.vertex_colors/255.0).shape[0]
+        else:
+            # For textured meshes, use vertex count
+            num_vertex_colors += np.asarray(meshes[i].vertices).shape[0]
 
     # Merge vertices and faces.
     vertices = np.zeros((num_vertices, 3), dtype=np.float64)
@@ -310,11 +315,17 @@ def merge_meshes(meshes):
     for i in range(len(meshes)):
         current_vertices = np.asarray(meshes[i].vertices)
         current_triangles = np.asarray(meshes[i].faces)
-        current_vertex_colors = np.asarray(meshes[i].visual.vertex_colors/255.0)
+        
+        # Handle both vertex colors and textured meshes
+        if hasattr(meshes[i].visual, 'vertex_colors'):
+            current_vertex_colors = np.asarray(meshes[i].visual.vertex_colors/255.0)
+        else:
+            # For textured meshes, use a default color
+            current_vertex_colors = np.ones((current_vertices.shape[0], 3)) * 0.7
 
         vertices[vertex_offset:vertex_offset + current_vertices.shape[0]] = current_vertices
         triangles[triangle_offset:triangle_offset + current_triangles.shape[0]] = current_triangles + vertex_offset
-        vertex_colors[vertex_color_offset:vertex_color_offset + current_vertex_colors.shape[0]] = current_vertex_colors[:, 0:3] 
+        vertex_colors[vertex_color_offset:vertex_color_offset + current_vertex_colors.shape[0]] = current_vertex_colors[:, 0:3] if current_vertex_colors.shape[1] >= 3 else current_vertex_colors
 
         vertex_offset += current_vertices.shape[0]
         triangle_offset += current_triangles.shape[0]
@@ -969,3 +980,226 @@ def create_video_from_frames(frame_paths, output_video_path, fps=5):
         else:
             print("Error: No valid frames to create video.")
             return False
+
+
+def save_ply_mesh(trimesh_meshes, output_ply_path):
+    """
+    将trimesh网格列表合并并保存为PLY格式
+    
+    Args:
+        trimesh_meshes: list of trimesh.Trimesh, 网格对象列表
+        output_ply_path: str, 输出PLY文件路径
+    
+    Returns:
+        bool: 保存是否成功
+    """
+    try:
+        if not trimesh_meshes:
+            print("Warning: No meshes to save.")
+            return False
+        
+        # 使用merge_meshes函数合并所有网格
+        merged_mesh = merge_meshes(trimesh_meshes)
+        
+        # 保存为PLY格式
+        o3d.io.write_triangle_mesh(output_ply_path, merged_mesh, write_ascii=False)
+        
+        return True
+    except Exception as e:
+        print(f"Error saving PLY file: {e}")
+        return False
+
+
+def save_ply_point_cloud(trimesh_meshes, output_ply_path, num_points=50000):
+    """
+    将trimesh网格列表转换为点云并保存为PLY格式
+    
+    Args:
+        trimesh_meshes: list of trimesh.Trimesh, 网格对象列表
+        output_ply_path: str, 输出PLY文件路径
+        num_points: int, 采样的点数
+    
+    Returns:
+        bool: 保存是否成功
+    """
+    try:
+        if not trimesh_meshes:
+            print("Warning: No meshes to save.")
+            return False
+        
+        # 合并所有网格
+        merged_mesh = merge_meshes(trimesh_meshes)
+        
+        # 从网格采样点云
+        pcd = merged_mesh.sample_points_uniformly(number_of_points=num_points)
+        
+        # 保存点云为PLY格式
+        o3d.io.write_point_cloud(output_ply_path, pcd, write_ascii=False)
+        
+        return True
+    except Exception as e:
+        print(f"Error saving PLY point cloud: {e}")
+        return False
+
+
+def create_ply_sequence_from_meshes(mesh_list, output_dir, scene_id, scene_idx, save_as_point_cloud=False, num_points=50000):
+    """
+    从trimesh网格列表序列创建PLY文件序列
+    
+    Args:
+        mesh_list: list of list of trimesh.Trimesh, 每个时间步的网格列表
+        output_dir: str, 输出目录
+        scene_id: str, 场景ID
+        scene_idx: int, 场景索引
+        save_as_point_cloud: bool, 是否保存为点云格式（True）或网格格式（False）
+        num_points: int, 如果保存为点云，采样的点数
+    
+    Returns:
+        list: 保存的PLY文件路径列表
+    """
+    os.makedirs(output_dir, exist_ok=True)
+    ply_paths = []
+    
+    for step_idx, trimesh_meshes in enumerate(mesh_list):
+        ply_filename = "{}_scene{:03d}_step{:04d}.ply".format(
+            scene_id, scene_idx, step_idx
+        )
+        ply_path = os.path.join(output_dir, ply_filename)
+        
+        if save_as_point_cloud:
+            success = save_ply_point_cloud(trimesh_meshes, ply_path, num_points)
+        else:
+            success = save_ply_mesh(trimesh_meshes, ply_path)
+        
+        if success:
+            ply_paths.append(ply_path)
+            print(f"  Saved PLY step {step_idx}/{len(mesh_list)-1}: {ply_path}")
+        else:
+            print(f"  Failed to save PLY step {step_idx}")
+    
+    print(f"Created {len(ply_paths)} PLY files in: {output_dir}")
+    return ply_paths
+
+
+def create_animated_ply_from_meshes(mesh_list, output_ply_path, save_as_point_cloud=False, num_points=50000, add_timestep_info=True):
+    """
+    将所有时间步的网格合并到单个PLY文件中，每个时间步作为独立的对象组
+    可以在Blender等3D软件中作为动画关键帧使用
+    
+    Args:
+        mesh_list: list of list of trimesh.Trimesh, 每个时间步的网格列表
+        output_ply_path: str, 输出PLY文件路径
+        save_as_point_cloud: bool, 是否保存为点云格式
+        num_points: int, 点云采样数
+        add_timestep_info: bool, 是否在顶点中添加时间步信息
+    
+    Returns:
+        bool: 保存是否成功
+    """
+    try:
+        import numpy as np
+        
+        if not mesh_list:
+            print("Warning: No meshes to save.")
+            return False
+        
+        print(f"Merging {len(mesh_list)} timesteps into single PLY file...")
+        
+        all_vertices = []
+        all_triangles = []
+        all_colors = []
+        all_timesteps = []
+        vertex_offset = 0
+        
+        for step_idx, trimesh_meshes in enumerate(mesh_list):
+            if not trimesh_meshes:
+                continue
+                
+            # 合并当前时间步的所有网格
+            merged_mesh = merge_meshes(trimesh_meshes)
+            
+            if save_as_point_cloud:
+                # 采样点云
+                pcd = merged_mesh.sample_points_uniformly(number_of_points=num_points)
+                vertices = np.asarray(pcd.points)
+                colors = np.asarray(pcd.colors) if pcd.has_colors() else np.ones((len(vertices), 3)) * 0.7
+                
+                # 对于点云，不需要三角形
+                all_vertices.append(vertices)
+                all_colors.append(colors)
+                
+            else:
+                # 网格模式
+                vertices = np.asarray(merged_mesh.vertices)
+                triangles = np.asarray(merged_mesh.triangles)
+                colors = np.asarray(merged_mesh.vertex_colors) if merged_mesh.has_vertex_colors() else np.ones((len(vertices), 3)) * 0.7
+                
+                # 调整三角形索引
+                adjusted_triangles = triangles + vertex_offset
+                
+                all_vertices.append(vertices)
+                all_triangles.append(adjusted_triangles)
+                all_colors.append(colors)
+                vertex_offset += len(vertices)
+            
+            # 记录时间步信息
+            timestep_array = np.full(len(vertices), step_idx, dtype=np.float32)
+            all_timesteps.append(timestep_array)
+            
+            print(f"  Processed timestep {step_idx}/{len(mesh_list)-1}")
+        
+        # 合并所有数据
+        final_vertices = np.vstack(all_vertices)
+        final_colors = np.vstack(all_colors)
+        final_timesteps = np.hstack(all_timesteps)
+        
+        print(f"Total vertices: {len(final_vertices)}")
+        
+        if save_as_point_cloud:
+            # 创建点云
+            pcd = o3d.geometry.PointCloud()
+            pcd.points = o3d.utility.Vector3dVector(final_vertices)
+            pcd.colors = o3d.utility.Vector3dVector(final_colors)
+            
+            # 保存
+            o3d.io.write_point_cloud(output_ply_path, pcd, write_ascii=False)
+            
+        else:
+            # 创建网格
+            final_triangles = np.vstack(all_triangles)
+            print(f"Total triangles: {len(final_triangles)}")
+            
+            mesh = o3d.geometry.TriangleMesh()
+            mesh.vertices = o3d.utility.Vector3dVector(final_vertices)
+            mesh.triangles = o3d.utility.Vector3iVector(final_triangles)
+            mesh.vertex_colors = o3d.utility.Vector3dVector(final_colors)
+            mesh.compute_vertex_normals()
+            
+            # 保存
+            o3d.io.write_triangle_mesh(output_ply_path, mesh, write_ascii=False)
+        
+        # 同时保存时间步信息到配套的JSON文件
+        if add_timestep_info:
+            json_path = output_ply_path.replace('.ply', '_timesteps.json')
+            import json
+            timestep_info = {
+                'num_timesteps': len(mesh_list),
+                'total_vertices': len(final_vertices),
+                'vertices_per_timestep': [len(v) for v in all_vertices],
+                'format': 'point_cloud' if save_as_point_cloud else 'mesh'
+            }
+            with open(json_path, 'w') as f:
+                json.dump(timestep_info, f, indent=2)
+            print(f"Saved timestep info to: {json_path}")
+        
+        print(f"Successfully saved animated PLY to: {output_ply_path}")
+        file_size = os.path.getsize(output_ply_path) / (1024 * 1024)
+        print(f"File size: {file_size:.2f} MB")
+        
+        return True
+        
+    except Exception as e:
+        print(f"Error creating animated PLY: {e}")
+        import traceback
+        traceback.print_exc()
+        return False

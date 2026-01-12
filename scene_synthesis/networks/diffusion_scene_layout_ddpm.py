@@ -11,6 +11,15 @@ from ..stats_logger import StatsLogger
 from transformers import BertTokenizer, BertModel
 import clip
 
+# 导入物体关系约束损失
+try:
+    from .relationship_loss import RelationshipLoss, EnhancedRelationshipLoss
+    from .constraint_loss import StrictConstraintLoss
+    RELATIONSHIP_LOSS_AVAILABLE = True
+except ImportError:
+    RELATIONSHIP_LOSS_AVAILABLE = False
+    print("Warning: RelationshipLoss or StrictConstraintLoss not available")
+
 class DiffusionSceneLayout_DDPM(Module):
 
     def __init__(self, n_classes, feature_extractor, config):
@@ -127,6 +136,26 @@ class DiffusionSceneLayout_DDPM(Module):
                 )
         else:
             self.arrange_emb_dim = 0
+        
+        # ===== 新增：家具数量 + 空间利用率条件 =====
+        self.density_condition = config.get("density_condition", False)
+        self.density_emb_dim = config.get("density_emb_dim", 32)
+        if self.density_condition:
+            # 输入: [num_furniture (1), space_utilization (1)] = 2 维
+            self.fc_density_condition = nn.Sequential(
+                nn.Linear(2, self.density_emb_dim, bias=False),
+                nn.LeakyReLU(0.1, inplace=True),
+                nn.Linear(self.density_emb_dim, self.density_emb_dim, bias=False),
+            )
+            print(f"[DiffusionSceneLayout] Using density condition (num_furniture + space_utilization)")
+            print(f"  - density_emb_dim: {self.density_emb_dim}")
+        else:
+            self.density_emb_dim = 0
+        
+        # NOTE: Constraint Loss is now handled entirely within GaussianDiffusion
+        # (initialized via DiffusionPoint -> GaussianDiffusion using train_stats_file)
+        self.constraint_loss_fn = None
+        self.relationship_loss_fn = None
 
     def get_loss(self, sample_params):
         # Unpack the sample_params
@@ -206,6 +235,24 @@ class DiffusionSceneLayout_DDPM(Module):
             condition = torch.cat([condition, arrange_condition_f], dim=-1).contiguous()
             room_layout_target  = torch.cat([ room_layout_target[:, :, 0:self.translation_dim], room_layout_target[:, :, self.translation_dim+self.size_dim:self.bbox_dim] ], dim=-1).contiguous()
 
+        # ===== 新增：density 条件 (家具数量 + 空间利用率) =====
+        if self.density_condition:
+            # 从 sample_params 获取条件
+            num_furniture = sample_params.get("num_furniture", None)
+            space_utilization = sample_params.get("space_utilization", None)
+            
+            if num_furniture is not None and space_utilization is not None:
+                # 拼接 [num_furniture, space_utilization] 形成 (B, 2)
+                density_input = torch.cat([num_furniture, space_utilization], dim=-1)
+                # 编码为 embedding
+                density_condition_f = self.fc_density_condition(density_input)  # (B, density_emb_dim)
+                # 扩展到每个点并拼接到 condition
+                density_condition_f = density_condition_f[:, None, :].repeat(1, num_points, 1)
+                if condition is not None:
+                    condition = torch.cat([condition, density_condition_f], dim=-1).contiguous()
+                else:
+                    condition = density_condition_f
+
         # use text embed for cross attention
         if self.text_condition:
             if self.text_glove_embedding:
@@ -220,13 +267,36 @@ class DiffusionSceneLayout_DDPM(Module):
         else:
             condition_cross = None
 
-        # denoise loss function
+        # denoise loss function 
+        # (包含扩散过程中计算的严格约束损失，因为 GaussianDiffusion 已配置此损失)
         loss, loss_dict = self.diffusion.get_loss_iter(room_layout_target, condition=condition, condition_cross=condition_cross)
+        
+        # ===== 新增：添加物体关系约束损失 (旧版) =====
+        if self.relationship_loss_fn is not None:
+            try:
+                # 计算关系约束损失
+                rel_loss, rel_loss_dict = self.relationship_loss_fn(
+                    translations, 
+                    sizes, 
+                    class_labels
+                )
+                
+                # 添加到总损失
+                loss = loss + self.relationship_loss_weight * rel_loss
+                
+                # 更新损失字典
+                loss_dict['loss.relationship'] = rel_loss
+                for key, value in rel_loss_dict.items():
+                    if key != 'relationship_loss':  # 避免重复
+                        loss_dict[f'loss.{key}'] = value
+            except Exception as e:
+                print(f"Warning: RelationshipLoss computation failed: {e}")
 
         return loss, loss_dict
 
     def sample(self, room_mask, num_points, point_dim, batch_size=1, text=None, 
-               partial_boxes=None, input_boxes=None, ret_traj=False, ddim=False, clip_denoised=False, freq=40, batch_seeds=None, 
+               partial_boxes=None, input_boxes=None, ret_traj=False, ddim=False, clip_denoised=False, freq=40, batch_seeds=None,
+               num_furniture=None, space_utilization=None,
                 ):
         device = room_mask.device
         noise = torch.randn((batch_size, num_points, point_dim))#, device=room_mask.device)
@@ -274,6 +344,32 @@ class DiffusionSceneLayout_DDPM(Module):
             arrange_condition_f = self.fc_arrange_condition(arrange_input)
             condition = torch.cat([condition, arrange_condition_f], dim=-1).contiguous()
 
+        # ===== 新增：density 条件 (家具数量 + 空间利用率) =====
+        if self.density_condition:
+            # 如果未提供，使用默认值（中等密度）
+            if num_furniture is None:
+                num_furniture = torch.tensor([[0.5]], device=device).repeat(batch_size, 1)
+            elif not isinstance(num_furniture, torch.Tensor):
+                num_furniture = torch.tensor([[num_furniture]], device=device, dtype=torch.float32).repeat(batch_size, 1)
+            else:
+                num_furniture = num_furniture.to(device)
+                
+            if space_utilization is None:
+                space_utilization = torch.tensor([[0.5]], device=device).repeat(batch_size, 1)
+            elif not isinstance(space_utilization, torch.Tensor):
+                space_utilization = torch.tensor([[space_utilization]], device=device, dtype=torch.float32).repeat(batch_size, 1)
+            else:
+                space_utilization = space_utilization.to(device)
+            
+            # 拼接并编码
+            density_input = torch.cat([num_furniture, space_utilization], dim=-1)  # (B, 2)
+            density_condition_f = self.fc_density_condition(density_input)  # (B, density_emb_dim)
+            density_condition_f = density_condition_f[:, None, :].repeat(1, num_points, 1)
+            
+            if condition is not None:
+                condition = torch.cat([condition, density_condition_f], dim=-1).contiguous()
+            else:
+                condition = density_condition_f
 
         if self.text_condition:
             if self.text_glove_embedding:
@@ -310,25 +406,34 @@ class DiffusionSceneLayout_DDPM(Module):
         return samples
 
     @torch.no_grad()
-    def generate_layout(self, room_mask, num_points, point_dim, batch_size=1, text=None, ret_traj=False, ddim=False, clip_denoised=False, batch_seeds=None, device="cpu", keep_empty=False):
+    def generate_layout(self, room_mask, num_points, point_dim, batch_size=1, text=None, ret_traj=False, ddim=False, clip_denoised=False, batch_seeds=None, device="cpu", keep_empty=False,
+                        num_furniture=None, space_utilization=None):
         
-        samples = self.sample(room_mask, num_points, point_dim, batch_size, text=text, ret_traj=ret_traj, ddim=ddim, clip_denoised=clip_denoised, batch_seeds=batch_seeds)
+        samples = self.sample(room_mask, num_points, point_dim, batch_size, text=text, ret_traj=ret_traj, ddim=ddim, clip_denoised=clip_denoised, batch_seeds=batch_seeds,
+                              num_furniture=num_furniture, space_utilization=space_utilization)
         
         return self.delete_empty_from_network_samples(samples, device=device, keep_empty=keep_empty)
 
     @torch.no_grad()
-    def generate_layout_progressive(self, room_mask, num_points, point_dim, batch_size=1, text=None, ret_traj=False, ddim=False, clip_denoised=False, batch_seeds=None, device="cpu", keep_empty=False, num_step=100):
+    def generate_layout_progressive(self, room_mask, num_points, point_dim, batch_size=1, text=None, ret_traj=False, ddim=False, clip_denoised=False, batch_seeds=None, device="cpu", keep_empty=False, num_step=100, start_percent=0.0,
+                                    num_furniture=None, space_utilization=None):
         
         # output dictionary of sample trajectory & sample some key steps
-        samples_traj = self.sample(room_mask, num_points, point_dim, batch_size, text=text, ret_traj=ret_traj, ddim=ddim, clip_denoised=clip_denoised, batch_seeds=batch_seeds, freq=num_step)
+        samples_traj = self.sample(room_mask, num_points, point_dim, batch_size, text=text, ret_traj=ret_traj, ddim=ddim, clip_denoised=clip_denoised, batch_seeds=batch_seeds, freq=num_step,
+                                   num_furniture=num_furniture, space_utilization=space_utilization)
         boxes_traj = {}
 
         # delete the initial noisy
         samples_traj = samples_traj[1:]
-
+        
+        # Calculate start index based on start_percent
+        start_idx = int(len(samples_traj) * start_percent)
+        samples_traj = samples_traj[start_idx:]
+        
         for i in range(len(samples_traj)):
             samples = samples_traj[i]
-            k_time = num_step * i
+            # Adjust k_time to reflect actual timestep in the diffusion process
+            k_time = num_step * (i + start_idx)
             boxes_traj[k_time] = self.delete_empty_from_network_samples(samples, device=device, keep_empty=keep_empty)
         return boxes_traj
     
@@ -351,12 +456,21 @@ class DiffusionSceneLayout_DDPM(Module):
     @torch.no_grad()
     def delete_empty_from_network_samples(self, samples, device="cpu", keep_empty=False):
         
+        # Extract class logits: shape [B, N, class_dim-1] where class_dim includes objectness
+        # For class_dim=22, we get 21 logits (exclude the objectness channel)
+        class_logits = samples[:, :, self.bbox_dim:self.bbox_dim+self.class_dim-1].contiguous()
+        argmax_indices = torch.argmax(class_logits, dim=-1)
+        
+        # Create one-hot encoding with correct num_classes
+        # n_classes = 23 (21 furniture + start + end tokens)
+        # We want one-hot with n_classes-2 = 21 dimensions (exclude start/end)
+        class_one_hot = nn.functional.one_hot(argmax_indices, num_classes=self.n_classes-2)
+        
         samples_dict = {
             "translations": samples[:, :, 0:self.translation_dim].contiguous(),
             "sizes": samples[:, :,  self.translation_dim:self.translation_dim+self.size_dim].contiguous(),
             "angles": samples[:, :, self.translation_dim+self.size_dim:self.bbox_dim].contiguous(),
-            "class_labels": nn.functional.one_hot( torch.argmax(samples[:, :, self.bbox_dim:self.bbox_dim+self.class_dim-1].contiguous(), dim=-1), \
-                            num_classes=self.n_classes-2),
+            "class_labels": class_one_hot,
             "objectness": samples[:, :, self.bbox_dim+self.class_dim-1:self.bbox_dim+self.class_dim]>=0,
         }
         if self.objfeat_dim > 0:

@@ -444,12 +444,19 @@ if __name__ == '__main__':
     random.Random(100).shuffle(real_images)
     random.Random(100).shuffle(fake_images)
     
+    # Adjust num_samples if insufficient images
+    actual_num_samples = min(args.num_samples, len(real_images), len(fake_images))
+    if actual_num_samples < args.num_samples:
+        print(f"WARNING: Adjusted num_samples from {args.num_samples} to {actual_num_samples} due to insufficient images")
+        print(f"  Real images: {len(real_images)}, Fake images: {len(fake_images)}")
+        print(f"  Recommendation: Generate at least {args.num_samples} scenes for reliable evaluation")
+    
     for i, fi in enumerate(real_images):
-        if i< args.num_samples:
+        if i< actual_num_samples:
             shutil.copyfile(fi, "{}/{:05d}.png".format(path_to_test_real_sample, i))
         
     for i, fi in enumerate(fake_images):
-        if i< args.num_samples:
+        if i< actual_num_samples:
             shutil.copyfile(fi, "{}/{:05d}.png".format(path_to_test_fake_sample, i))
 
     args.path_real = path_to_test_real_sample

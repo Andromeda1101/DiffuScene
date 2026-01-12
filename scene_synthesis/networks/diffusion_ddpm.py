@@ -15,6 +15,14 @@ from functools import partial
 from collections import namedtuple
 from .loss import axis_aligned_bbox_overlaps_3d
 
+# 导入严格约束损失
+try:
+    from .constraint_loss import DiffusionConstraintLoss, StrictConstraintLoss
+    CONSTRAINT_LOSS_AVAILABLE = True
+except ImportError:
+    CONSTRAINT_LOSS_AVAILABLE = False
+    print("Warning: constraint_loss module not available")
+
 
 ModelPrediction =  namedtuple('ModelPrediction', ['pred_noise', 'pred_x_start'])
 
@@ -81,7 +89,7 @@ def get_betas(schedule_type, b_start, b_end, time_num):
             
             return np.array(betas).astype(np.float64)
         
-        betas_for_alpha_bar(
+        betas = betas_for_alpha_bar(
             time_num,
             lambda t: math.cos((t + 0.008) / 1.008 * math.pi / 2) ** 2,
         )
@@ -134,21 +142,6 @@ class GaussianDiffusion:
         self.objfeat_dim = config.get("objfeat_dim", 0)
         self.loss_separate = loss_separate
         self.loss_iou = loss_iou
-        if self.loss_iou:
-            with open(train_stats_file, "r") as f:
-                train_stats = json.load(f)
-            self._centroids = train_stats["bounds_translations"]
-            self._centroids = (np.array(self._centroids[:3]), np.array(self._centroids[3:]))
-            self._centroids_min, self._centroids_max = torch.from_numpy(self._centroids[0]).float(), torch.from_numpy(self._centroids[1]).float()
-            print('load centriods min {} and max {} in Gausssion Diffusion'.format(self._centroids[0], self._centroids[1]))
-            
-            self._sizes = train_stats["bounds_sizes"]
-            self._sizes = (np.array(self._sizes[:3]), np.array(self._sizes[3:]))
-            self._sizes_min, self._sizes_max = torch.from_numpy(self._sizes[0]).float(), torch.from_numpy(self._sizes[1]).float()
-            print('load sizes min {} and max {} in Gausssion Diffusion'.format( self._sizes[0], self._sizes[1] ))
-            
-            self._angles = train_stats["bounds_angles"]
-            self._angles = (np.array(self._angles[0]), np.array(self._angles[1]))
 
         self.room_partial_condition = config.get("room_partial_condition", False)
         self.room_arrange_condition = config.get("room_arrange_condition", False)
@@ -201,6 +194,60 @@ class GaussianDiffusion:
         elif model_mean_type == 'v':
             loss_weight = snr / (snr + 1)
         self.loss_weight = loss_weight
+
+        # ===== 初始化物理边界与尺寸 bounds =====
+        # 约束配置可能在 diffusion_kwargs 子配置中，也可能在根配置中
+        # 优先从 diffusion_kwargs 读取
+        constraint_config = config.get("diffusion_kwargs", config)
+        
+        # 严格约束损失和 IoU 损失都需要这些 bounds
+        if (constraint_config.get("use_constraint_loss", False) or self.loss_iou) and train_stats_file:
+            with open(train_stats_file, "r") as f:
+                train_stats = json.load(f)
+            self._centroids = train_stats["bounds_translations"]
+            self._centroids = (np.array(self._centroids[:3]), np.array(self._centroids[3:]))
+            self._centroids_min, self._centroids_max = torch.from_numpy(self._centroids[0]).float(), torch.from_numpy(self._centroids[1]).float()
+            
+            self._sizes = train_stats["bounds_sizes"]
+            self._sizes = (np.array(self._sizes[:3]), np.array(self._sizes[3:]))
+            self._sizes_min, self._sizes_max = torch.from_numpy(self._sizes[0]).float(), torch.from_numpy(self._sizes[1]).float()
+            
+            self._angles = train_stats["bounds_angles"]
+            self._angles = (np.array(self._angles[0]), np.array(self._angles[1]))
+            print(f"[GaussianDiffusion] Loaded dataset bounds for constraints/IoU from {train_stats_file}")
+
+        # ===== 初始化严格约束损失 =====
+        self.use_constraint_loss = constraint_config.get("use_constraint_loss", False)
+        if self.use_constraint_loss and CONSTRAINT_LOSS_AVAILABLE:
+            self.constraint_loss_fn = DiffusionConstraintLoss(
+                translation_dim=self.translation_dim,
+                size_dim=self.size_dim,
+                angle_dim=self.angle_dim,
+                bbox_dim=self.bbox_dim,
+                class_dim=self.class_dim,
+                objectness_dim=self.objectness_dim,
+                constraint_weight=constraint_config.get("constraint_weight", 1.0),
+                boundary_weight=constraint_config.get("strict_boundary_weight", 10.0),
+                collision_weight=constraint_config.get("strict_collision_weight", 5.0),
+                penetration_weight=constraint_config.get("strict_penetration_weight", 3.0),
+                margin=constraint_config.get("constraint_margin", 0.02),
+                range_constraint_weight=constraint_config.get("range_constraint_weight", 0.5),
+                aspect_ratio_weight=constraint_config.get("aspect_ratio_weight", 1.0),
+                size_reg_weight=constraint_config.get("size_reg_weight", 0.3),
+                soft_boundary_weight=constraint_config.get("soft_boundary_weight", 0.3),
+                centroids_min=self._centroids_min,
+                centroids_max=self._centroids_max,
+                sizes_min=self._sizes_min,
+                sizes_max=self._sizes_max
+            )
+            print(f"[GaussianDiffusion] Using StrictConstraintLoss with AspectRatio and SizeReg")
+            print(f"  - constraint_weight: {self.constraint_loss_fn.constraint_weight}")
+            print(f"  - aspect_ratio_weight: {constraint_config.get('aspect_ratio_weight', 1.0)}")
+            print(f"  - size_reg_weight: {constraint_config.get('size_reg_weight', 0.3)}")
+        else:
+            self.constraint_loss_fn = None
+            if self.use_constraint_loss and not CONSTRAINT_LOSS_AVAILABLE:
+                print("Warning: constraint_loss requested but module not available")
 
     @staticmethod
     def _extract(a, t, x_shape):
@@ -625,7 +672,16 @@ class GaussianDiffusion:
                     assert axis_aligned_bbox_corn.shape[-1] == 6
                     # compute iou
                     bbox_iou = axis_aligned_bbox_overlaps_3d(axis_aligned_bbox_corn, axis_aligned_bbox_corn)
+                    
+                    # Mask out diagonal (self-overlap) to avoid counting an object overlapping with itself
+                    N = bbox_iou.shape[-1]
+                    eye_mask = torch.eye(N, device=bbox_iou.device).bool().unsqueeze(0) # (1, N, N)
+                    bbox_iou.masked_fill_(eye_mask, 0.0)
+                    
                     bbox_iou_mask = valid_mask[:, :, None] * valid_mask[:, None, :]
+                    # Also mask diagonal in the denominator
+                    bbox_iou_mask.masked_fill_(eye_mask, 0.0)
+                    
                     bbox_iou_valid = bbox_iou * bbox_iou_mask
                     bbox_iou_valid_avg = bbox_iou_valid.sum( dim=list(range(1, len(bbox_iou_valid.shape))) ) / ( bbox_iou_mask.sum( dim=list(range(1, len(bbox_iou_valid.shape))) ) + 1e-6)
                     # get the iou loss weight w.r.t time
@@ -638,6 +694,40 @@ class GaussianDiffusion:
                     bbox_iou = torch.zeros(B).to(data_start.device)
                     loss_iou_valid_avg = torch.zeros(B).to(data_start.device)
                     bbox_iou_valid_avg = torch.zeros(B).to(data_start.device)
+                
+                # ===== 新增：严格约束损失（基于预测值x_recon）=====
+                constraint_loss = torch.tensor(0.0, device=data_start.device)
+                constraint_boundary = torch.tensor(0.0, device=data_start.device)
+                constraint_collision = torch.tensor(0.0, device=data_start.device)
+                constraint_penetration = torch.tensor(0.0, device=data_start.device)
+                range_constraint = torch.tensor(0.0, device=data_start.device)
+                
+                if self.constraint_loss_fn is not None:
+                    # 获取预测的x_recon（如果还没计算的话）
+                    if not self.loss_iou:
+                        if self.model_mean_type == 'eps':
+                            x_recon = self._predict_xstart_from_eps(data_t, t, eps=denoise_out)
+                        elif self.model_mean_type == 'x0': 
+                            x_recon = denoise_out
+                        elif self.model_mean_type == 'v':
+                            x_recon = self._predict_start_from_v(data_t, t, v=denoise_out)
+                        
+                        # FIX: Do NOT clamp x_recon before constraint loss!
+                        # Clamping prevents the loss from seeing out-of-bounds values.
+                        # x_recon = torch.clamp(x_recon, -1.0, 1.0)
+                    
+                    # 计算约束损失（基于预测值！）
+                    alphas_cumprod_t = self._extract(self.alphas_cumprod.to(data_start.device), t, torch.Size([B]))
+                    constraint_loss, constraint_dict = self.constraint_loss_fn(x_recon, alphas_cumprod_t)
+                    
+                    # 提取各项约束损失
+                    constraint_boundary = constraint_dict.get('boundary', torch.tensor(0.0))
+                    constraint_collision = constraint_dict.get('collision', torch.tensor(0.0))
+                    constraint_penetration = constraint_dict.get('penetration', torch.tensor(0.0))
+                    range_constraint = constraint_dict.get('range', torch.tensor(0.0))
+                    
+                    # 添加到总损失
+                    losses_weight = losses_weight + constraint_loss
                     
                 return losses_weight, {
                     'loss.bbox': loss_bbox.mean(),
@@ -648,7 +738,13 @@ class GaussianDiffusion:
                     'loss.object': loss_object.mean(),
                     'loss.objfeat': loss_objfeat.mean(),
                     'loss.liou': loss_iou_valid_avg.mean(), 
-                    'loss.bbox_iou': bbox_iou_valid_avg.mean(), 
+                    'loss.bbox_iou': bbox_iou_valid_avg.mean(),
+                    # 新增约束损失
+                    'loss.constraint': constraint_loss.mean() if isinstance(constraint_loss, torch.Tensor) else constraint_loss,
+                    'loss.boundary': constraint_boundary.mean() if isinstance(constraint_boundary, torch.Tensor) else constraint_boundary,
+                    'loss.collision': constraint_collision.mean() if isinstance(constraint_collision, torch.Tensor) else constraint_collision,
+                    'loss.penetration': constraint_penetration.mean() if isinstance(constraint_penetration, torch.Tensor) else constraint_penetration,
+                    'loss.range_constraint': range_constraint.mean() if isinstance(range_constraint, torch.Tensor) else range_constraint,
                 }
             else:
                 print('unimplement point dim is: ', data_start.shape[-1])
@@ -720,8 +816,14 @@ class GaussianDiffusion:
 
 class DiffusionPoint(nn.Module):
     def __init__(self, denoise_net, config, schedule_type='linear', beta_start=0.0001, beta_end=0.02, time_num=1000, 
-            loss_type='mse', model_mean_type='eps', model_var_type ='fixedsmall', loss_separate=False, loss_iou=False, train_stats_file=None):
-          
+            loss_type='mse', model_mean_type='eps', model_var_type='fixedsmall', loss_separate=False, loss_iou=False, 
+            train_stats_file=None, **kwargs):
+        """
+        DiffusionPoint 初始化
+        
+        注意：**kwargs 会被忽略，但允许 diffusion_kwargs 中包含额外的配置项
+        （如 use_constraint_loss, constraint_weight 等），这些会被 GaussianDiffusion 读取
+        """
         super(DiffusionPoint, self).__init__()
         
         betas = get_betas(schedule_type, beta_start, beta_end, time_num)
@@ -729,6 +831,9 @@ class DiffusionPoint(nn.Module):
         self.diffusion = GaussianDiffusion(config, betas, loss_type, model_mean_type, model_var_type, loss_separate, loss_iou, train_stats_file)
 
         self.model = denoise_net
+        
+        # 初始化 constraint_loss_fn（可以后续设置）
+        self.constraint_loss_fn = None
 
 
     def prior_kl(self, x0):
@@ -765,6 +870,10 @@ class DiffusionPoint(nn.Module):
 
         if noises is not None:
             noises[t!=0] = torch.randn((t!=0).sum(), *noises.shape[1:]).to(noises)
+
+        # 在 p_losses 前设置 constraint_loss_fn（如果有的话）
+        if self.constraint_loss_fn is not None:
+            self.diffusion.constraint_loss_fn = self.constraint_loss_fn
 
         losses, loss_dict = self.diffusion.p_losses(
             denoise_fn=self._denoise, data_start=data, t=t, noise=noises, condition=condition, condition_cross=condition_cross)

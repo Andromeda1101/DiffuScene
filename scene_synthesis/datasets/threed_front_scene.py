@@ -276,8 +276,6 @@ class ThreedFutureModel(BaseThreedFutureModel):
                 skip_texture=True
             )
         except:
-            import pdb
-            pdb.set_trace()
             print("Loading model failed", flush=True)
             print(self.raw_model_path, flush=True)
             raise
